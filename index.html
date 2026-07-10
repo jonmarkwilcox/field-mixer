@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Field Mixer</title>
+<meta name="theme-color" content="#FAF3E1" />
+<link rel="manifest" href="manifest.webmanifest" />
+<link rel="apple-touch-icon" href="icon-180.png" />
+<link rel="icon" type="image/png" href="icon-180.png" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<meta name="apple-mobile-web-app-title" content="Field Mixer" />
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.26.4/babel.min.js"></script>
+<style>html,body{margin:0;background:#FAF3E1}</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useRef, useEffect } = React;
+
+// ---------- Cotman Field Set: 14 half pans (Winsor & Newton) ----------
+const PAINTS = [
+  { id: "lemon", name: "Lemon Yellow Hue", code: "PY175", rgb: [247, 235, 97] },
+  { id: "cadyel", name: "Cadmium Yellow Hue", code: "PY97, PY65", rgb: [252, 194, 20] },
+  { id: "cadred", name: "Cadmium Red Hue", code: "PR149, PR255", rgb: [215, 60, 44] },
+  { id: "aliz", name: "Alizarin Crimson Hue", code: "PR179", rgb: [158, 38, 60] },
+  { id: "rose", name: "Permanent Rose", code: "PV19", rgb: [222, 66, 132] },
+  { id: "ultra", name: "Ultramarine", code: "PB29", rgb: [36, 59, 139] },
+  { id: "cerul", name: "Cerulean Blue Hue", code: "PB15", rgb: [22, 118, 187] },
+  { id: "virid", name: "Viridian Hue", code: "PG7", rgb: [12, 120, 105] },
+  { id: "sap", name: "Sap Green", code: "PY139, PG36, PR101", rgb: [101, 132, 43] },
+  { id: "bsienna", name: "Burnt Sienna", code: "PR101", rgb: [141, 66, 37] },
+  { id: "bumber", name: "Burnt Umber", code: "PBr7, PY42", rgb: [77, 53, 35] },
+  { id: "paynes", name: "Payne's Gray", code: "PBk7, PB29, PB15", rgb: [60, 66, 84] },
+  { id: "black", name: "Ivory Black", code: "PBk9", rgb: [40, 38, 38] },
+  { id: "white", name: "Chinese White", code: "PW5", rgb: [246, 246, 240] },
+];
+
+// ---------- Colour math: Kubelka–Munk single-constant mixing ----------
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const srgbToLin = (c) => Math.pow(clamp(c / 255, 0, 1), 2.2);
+const linToSrgb = (r) => Math.round(clamp(Math.pow(clamp(r, 0, 1), 1 / 2.2), 0, 1) * 255);
+const ksFromR = (R) => {
+  const r = clamp(R, 0.002, 0.985);
+  return ((1 - r) * (1 - r)) / (2 * r);
+};
+const rFromKS = (ks) => 1 + ks - Math.sqrt(ks * ks + 2 * ks);
+
+// Precompute each paint's K/S per channel
+const PAINT_KS = PAINTS.map((p) => p.rgb.map((c) => ksFromR(srgbToLin(c))));
+
+// Mix: weights sum to 1 over paint indices; dilution 0..1 scales pigment load
+function mixColor(indices, weights, dilution) {
+  const out = [0, 0, 0];
+  for (let ch = 0; ch < 3; ch++) {
+    let ks = 0;
+    for (let i = 0; i < indices.length; i++) ks += weights[i] * PAINT_KS[indices[i]][ch];
+    ks *= 1 - dilution;
+    out[ch] = linToSrgb(rFromKS(ks));
+  }
+  return out;
+}
+
+// sRGB -> Lab (D65) for perceptual distance
+function rgbToLab([r, g, b]) {
+  const f = (c) => {
+    c /= 255;
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  const R = f(r), G = f(g), B = f(b);
+  let X = (R * 0.4124 + G * 0.3576 + B * 0.1805) / 0.95047;
+  let Y = R * 0.2126 + G * 0.7152 + B * 0.0722;
+  let Z = (R * 0.0193 + G * 0.1192 + B * 0.9505) / 1.08883;
+  const g2 = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  X = g2(X); Y = g2(Y); Z = g2(Z);
+  return [116 * Y - 16, 500 * (X - Y), 200 * (Y - Z)];
+}
+const deltaE = (a, b) => {
+  const [l1, a1, b1] = a, [l2, a2, b2] = b;
+  return Math.sqrt((l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2);
+};
+
+const DILUTIONS = [0, 0.15, 0.3, 0.45, 0.6, 0.75, 0.87];
+const DILUTION_LABEL = {
+  0: "full strength — straight from the pan",
+  0.15: "a touch of water",
+  0.3: "slightly diluted",
+  0.45: "a medium wash",
+  0.6: "a diluted wash",
+  0.75: "a light wash",
+  0.87: "a very light wash — mostly water",
+};
+
+// Turn weights into friendly "parts" (e.g. 2 : 1)
+function toParts(weights) {
+  const minW = Math.min(...weights);
+  const rel = weights.map((w) => clamp(Math.round(w / minW), 1, 6));
+  const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+  const g = rel.reduce((a, b) => gcd(a, b));
+  return rel.map((r) => r / g);
+}
+
+function findRecipes(target) {
+  const targetLab = rgbToLab(target);
+  const results = [];
+  const push = (indices, weights, dilution) => {
+    const rgb = mixColor(indices, weights, dilution);
+    const dE = deltaE(rgbToLab(rgb), targetLab);
+    results.push({ indices, weights, dilution, rgb, dE });
+  };
+
+  // Singles
+  for (let i = 0; i < PAINTS.length; i++)
+    for (const d of DILUTIONS) push([i], [1], d);
+
+  // Pairs
+  for (let i = 0; i < PAINTS.length; i++)
+    for (let j = i + 1; j < PAINTS.length; j++)
+      for (let t = 0.1; t < 0.95; t += 0.1)
+        for (const d of DILUTIONS) push([i, j], [t, 1 - t], d);
+
+  results.sort((a, b) => a.dE - b.dE);
+
+  // Triples seeded from best pairs
+  const seen = new Set();
+  const topPairs = [];
+  for (const r of results) {
+    if (r.indices.length !== 2) continue;
+    const key = r.indices.join("-");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    topPairs.push(r);
+    if (topPairs.length >= 8) break;
+  }
+  for (const pair of topPairs) {
+    for (let k = 0; k < PAINTS.length; k++) {
+      if (pair.indices.includes(k)) continue;
+      for (const s of [0.1, 0.2, 0.3, 0.4])
+        for (const d of DILUTIONS)
+          push(
+            [...pair.indices, k],
+            [pair.weights[0] * (1 - s), pair.weights[1] * (1 - s), s],
+            d
+          );
+    }
+  }
+
+  results.sort((a, b) => a.dE - b.dE);
+
+  // Dedupe by paint set, keep top 3
+  const out = [];
+  const usedSets = new Set();
+  for (const r of results) {
+    const key = [...r.indices].sort((a, b) => a - b).join("-");
+    if (usedSets.has(key)) continue;
+    usedSets.add(key);
+    out.push(r);
+    if (out.length === 3) break;
+  }
+  return out;
+}
+
+const matchLabel = (dE) =>
+  dE < 3 ? "Excellent match" : dE < 6 ? "Very close" : dE < 12 ? "Close" : "Nearest possible";
+
+const rgbCss = ([r, g, b]) => `rgb(${r},${g},${b})`;
+
+// SVG fractal noise used for paper grain + pigment granulation
+const GRAIN = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E")`;
+const hex = ([r, g, b]) =>
+  "#" + [r, g, b].map((c) => c.toString(16).padStart(2, "0")).join("").toUpperCase();
+
+// Diluted swatch colour for wash gradients
+const washOf = (paintIndex, d) => rgbCss(mixColor([paintIndex], [1], d));
+
+// Deterministic pseudo-random per pan, so each pan wears in its own way
+const seeded = (n) => {
+  const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return x - Math.floor(x);
+};
+function panSurface(i) {
+  const r1 = seeded(i * 3 + 1), r2 = seeded(i * 3 + 2), r3 = seeded(i * 3 + 3);
+  const dipX = 28 + r1 * 44, dipY = 24 + r2 * 46;
+  const corner = r3 > 0.5 ? "88% 92%" : "10% 90%";
+  return [
+    `radial-gradient(56% 48% at ${dipX.toFixed(0)}% ${dipY.toFixed(0)}% , rgba(255,255,255,${(0.14 + r2 * 0.14).toFixed(2)}), transparent 68%)`,
+    `radial-gradient(120% 90% at ${corner}, rgba(20,10,0,.24), transparent 55%)`,
+    `linear-gradient(${(130 + r1 * 50).toFixed(0)}deg, ${washOf(i, 0.2)} 0%, ${washOf(i, 0)} ${(50 + r3 * 25).toFixed(0)}%)`,
+  ].join(", ");
+}
+
+// Little paint splatter, deterministic per seed
+function Splatter({ colors, seed = 1, style }) {
+  const blobs = [];
+  for (let k = 0; k < 7; k++) {
+    const a = seeded(seed * 17 + k) * Math.PI * 2;
+    const d = 8 + seeded(seed * 31 + k) * 34;
+    blobs.push({
+      cx: 50 + Math.cos(a) * d,
+      cy: 50 + Math.sin(a) * d * 0.8,
+      r: 1.2 + seeded(seed * 7 + k) * 4.2,
+      fill: colors[k % colors.length],
+      o: 0.35 + seeded(seed * 5 + k) * 0.4,
+    });
+  }
+  return (
+    <svg viewBox="0 0 100 100" style={style} aria-hidden="true">
+      {blobs.map((b, k) => (
+        <circle key={k} cx={b.cx} cy={b.cy} r={b.r} fill={b.fill} opacity={b.o} />
+      ))}
+    </svg>
+  );
+}
+
+// ---------- Components ----------
+function RecipeCard({ recipe, target, rank, delay }) {
+  const parts = toParts(recipe.weights);
+  return (
+    <div className="card" style={{ animationDelay: `${delay}ms` }}>
+      <div className="card-head">
+        <span className="rank">Mix {rank}</span>
+        <span className={"match " + (recipe.dE < 6 ? "good" : "ok")}>
+          {matchLabel(recipe.dE)}
+        </span>
+      </div>
+
+      <div className="compare">
+        <div className="dab" style={{ background: rgbCss(target) }}>
+          <span>photo</span>
+        </div>
+        <div className="dab mix" style={{ background: rgbCss(recipe.rgb), animationDelay: `${delay + 200}ms` }}>
+          <span>your mix</span>
+        </div>
+      </div>
+
+      <div className="ingredients">
+        {recipe.indices.map((pi, i) => (
+          <div className="ingredient" key={pi}>
+            <div
+              className="pan-rim"
+              style={{ transform: `scale(${0.78 + recipe.weights[i] * 0.35})` }}
+            >
+              <span className="pan" style={{ background: panSurface(pi) }} />
+            </div>
+            <div className="ing-text">
+              <strong>
+                {parts[i]} part{parts[i] !== 1 ? "s" : ""}
+              </strong>{" "}
+              {PAINTS[pi].name}
+              <em>{PAINTS[pi].code}</em>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="water">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+          <path
+            d="M12 3c3.5 4.6 6 7.9 6 11a6 6 0 1 1-12 0c0-3.1 2.5-6.4 6-11z"
+            stroke="currentColor"
+            strokeWidth="1.8"
+          />
+        </svg>
+        {DILUTION_LABEL[recipe.dilution]}
+      </div>
+    </div>
+  );
+}
+
+function FieldMixer() {
+  const [tab, setTab] = useState("mix");
+  const [imgSrc, setImgSrc] = useState(null);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [loadError, setLoadError] = useState(null);
+  const [picked, setPicked] = useState(null); // {rgb, x, y}
+  const [recipes, setRecipes] = useState(null);
+  const canvasRef = useRef(null);
+  const imgRef = useRef(null);
+  const fileRef = useRef(null);
+
+  const drawImage = (img) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const maxW = 1400;
+    const scale = Math.min(1, maxW / img.naturalWidth);
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+  };
+
+  const onFile = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // allow re-picking the same photo
+    if (!file) return;
+    setLoadError(null);
+    setPicked(null);
+    setRecipes(null);
+    const reader = new FileReader();
+    reader.onerror = () => setLoadError("Couldn't read that file. Please try another photo.");
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        imgRef.current = img;
+        setImgSrc(reader.result);
+        setImgLoaded(true);
+      };
+      img.onerror = () =>
+        setLoadError(
+          "That photo format couldn't be opened here. If it's an iPhone HEIC photo, try taking a screenshot of it and uploading the screenshot instead."
+        );
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  useEffect(() => {
+    if (imgLoaded && imgRef.current) drawImage(imgRef.current);
+  }, [imgLoaded, imgSrc]);
+
+  const samplePoint = (e) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = clamp(Math.round(((e.clientX - rect.left) / rect.width) * canvas.width), 2, canvas.width - 3);
+    const y = clamp(Math.round(((e.clientY - rect.top) / rect.height) * canvas.height), 2, canvas.height - 3);
+    const data = canvas.getContext("2d").getImageData(x - 2, y - 2, 5, 5).data;
+    let r = 0, g = 0, b = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      r += data[i]; g += data[i + 1]; b += data[i + 2];
+    }
+    const n = data.length / 4;
+    const rgb = [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
+    setPicked({ rgb, relX: (e.clientX - rect.left) / rect.width, relY: (e.clientY - rect.top) / rect.height });
+    setRecipes(findRecipes(rgb));
+  };
+
+  return (
+    <div className="app">
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;1,9..144,400&display=swap');
+
+        :root {
+          --paper: #FAF3E1;
+          --paper-deep: #F1E7D2;
+          --ink: #3B3122;
+          --ink-soft: #8A7C63;
+          --line: #E4D8BE;
+          --card: #FFFBEF;
+          --ultra: #35519E;
+        }
+        * { box-sizing: border-box; margin: 0; }
+        .app {
+          position: relative;
+          min-height: 100vh;
+          background:
+            radial-gradient(900px 420px at 15% -140px, rgba(250, 227, 160, .5), transparent 70%),
+            radial-gradient(800px 460px at 95% -100px, rgba(240, 190, 200, .35), transparent 70%),
+            var(--paper);
+          color: var(--ink);
+          font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+          font-size: 15px;
+          line-height: 1.45;
+          padding-bottom: 56px;
+        }
+        /* cold-press paper grain over everything */
+        .app::before {
+          content: ""; position: fixed; inset: 0; z-index: 0;
+          background-image: ${GRAIN}; background-size: 140px;
+          opacity: .07; mix-blend-mode: multiply; pointer-events: none;
+        }
+        .wrap { position: relative; z-index: 1; max-width: 560px; margin: 0 auto; padding: 0 18px; }
+
+        header { position: relative; padding: 32px 0 14px; }
+        .kicker {
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 11px; letter-spacing: .14em; text-transform: uppercase;
+          color: var(--ink-soft);
+        }
+        h1 {
+          position: relative; display: inline-block;
+          font-family: "Fraunces", Georgia, serif;
+          font-weight: 600; font-size: 34px; line-height: 1.05;
+          margin-top: 6px; letter-spacing: -0.01em;
+        }
+        /* brush-stroke wash behind the title */
+        h1::before {
+          content: ""; position: absolute; z-index: -1;
+          left: -8px; right: -20px; top: 52%; height: 18px;
+          background: linear-gradient(92deg,
+            rgba(247, 205, 88, .55), rgba(233, 149, 130, .45) 55%, rgba(120, 158, 196, .4));
+          border-radius: 48% 52% 55% 45% / 60% 45% 55% 40%;
+          filter: blur(1.5px);
+        }
+        .sub { color: var(--ink-soft); margin-top: 8px; font-size: 14px; }
+
+        .tabs {
+          display: flex; gap: 6px; margin: 20px 0 22px;
+          border-bottom: 1px solid var(--line);
+        }
+        .tab {
+          appearance: none; background: none; border: none;
+          font: inherit; font-weight: 600; color: var(--ink-soft);
+          padding: 8px 4px 10px; margin-right: 14px; cursor: pointer;
+          position: relative;
+        }
+        .tab.active { color: var(--ink); }
+        .tab.active::after {
+          content: ""; position: absolute; left: 0; right: 0; bottom: -2px; height: 5px;
+          background: linear-gradient(90deg, rgba(53,81,158,.75), rgba(53,81,158,.35));
+          border-radius: 40% 60% 50% 50% / 70% 60% 40% 30%;
+          filter: blur(.4px);
+        }
+        .tab:focus-visible { outline: 2px solid var(--ultra); outline-offset: 2px; }
+
+        .upload {
+          display: flex; flex-direction: column; align-items: center; gap: 10px;
+          border: 1.5px dashed var(--line); border-radius: 16px;
+          background: var(--card);
+          padding: 46px 20px; text-align: center; cursor: pointer;
+          box-shadow: 0 2px 10px rgba(120, 95, 40, .06);
+        }
+        .upload strong { font-family: "Fraunces", Georgia, serif; font-size: 18px; font-weight: 600; }
+        .upload span { color: var(--ink-soft); font-size: 13px; }
+        .upload:focus-visible { outline: 2px solid var(--ultra); outline-offset: 2px; }
+
+        .canvas-box { position: relative; border-radius: 14px; overflow: hidden;
+          box-shadow: 0 1px 0 var(--line), 0 10px 28px rgba(60,50,25,.10); }
+        canvas { display: block; width: 100%; height: auto; touch-action: manipulation; cursor: crosshair; }
+        .marker {
+          position: absolute; width: 26px; height: 26px; border-radius: 50%;
+          border: 2.5px solid #fff; box-shadow: 0 0 0 1.5px rgba(0,0,0,.45), 0 2px 6px rgba(0,0,0,.3);
+          transform: translate(-50%, -50%); pointer-events: none;
+        }
+        .hint { color: var(--ink-soft); font-size: 13px; margin-top: 10px; text-align: center; }
+        .rephoto {
+          appearance: none; border: 1px solid var(--line); background: var(--card);
+          border-radius: 999px; padding: 7px 14px; font: inherit; font-size: 13px;
+          font-weight: 600; color: var(--ink); cursor: pointer; margin-top: 12px;
+        }
+        .error {
+          margin-top: 14px; padding: 11px 14px; border-radius: 10px;
+          background: #FBEDE8; border: 1px solid #E8C9BC; color: #7C3A22; font-size: 13.5px;
+        }
+
+        .target-row {
+          display: flex; align-items: center; gap: 14px; margin: 22px 0 6px;
+        }
+        .target-swatch {
+          width: 58px; height: 58px; flex: none; position: relative; overflow: hidden;
+          border-radius: 46% 54% 50% 50% / 55% 46% 54% 45%;
+          box-shadow: inset 0 0 0 1px rgba(0,0,0,.08);
+        }
+        .target-swatch::after, .compare .dab::after {
+          content: ""; position: absolute; inset: 0;
+          background-image: ${GRAIN}; background-size: 140px;
+          opacity: .1; mix-blend-mode: multiply; pointer-events: none;
+        }
+        .target-row h2 { font-family: "Fraunces", Georgia, serif; font-size: 20px; font-weight: 600; }
+        .target-row code {
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 12px; color: var(--ink-soft);
+        }
+
+        .card {
+          background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+          padding: 16px; margin-top: 14px;
+          box-shadow: 0 2px 12px rgba(120, 95, 40, .07);
+        }
+        .card-head { display: flex; justify-content: space-between; align-items: baseline; }
+        .rank {
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-soft);
+        }
+        .match { font-size: 12px; font-weight: 700; }
+        .match.good { color: #4A7141; }
+        .match.ok { color: #9A7526; }
+
+        .compare { display: flex; gap: 0; margin: 12px 0 14px; }
+        .compare .dab {
+          flex: 1; height: 62px; display: flex; align-items: flex-end; padding: 6px 9px;
+          position: relative; overflow: hidden;
+        }
+        .compare .dab:first-child { border-radius: 14px 3px 3px 14px; }
+        .compare .dab:last-child { border-radius: 3px 14px 14px 3px; }
+        .compare .dab span {
+          position: relative; z-index: 1;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 10px; letter-spacing: .08em; text-transform: uppercase;
+          background: rgba(255,252,240,.85); color: #4A4335; padding: 2px 6px; border-radius: 4px;
+        }
+
+        .ingredient { display: flex; align-items: center; gap: 12px; padding: 6px 0; }
+        /* square half-pan: plastic rim + textured paint block */
+        .pan-rim {
+          flex: none; padding: 3px; border-radius: 7px;
+          background: linear-gradient(155deg, #FFFFFF, #E9E2D0);
+          box-shadow: 0 1px 3px rgba(90, 70, 30, .25), inset 0 1px 0 rgba(255,255,255,.9);
+        }
+        .pan {
+          width: 34px; height: 34px; display: block;
+          border-radius: 4px; position: relative; overflow: hidden;
+          box-shadow:
+            inset 0 3px 6px rgba(0,0,0,.38),
+            inset 0 -1px 2px rgba(255,255,255,.18),
+            inset 2px 0 4px rgba(0,0,0,.18);
+        }
+        .pan::after {
+          content: ""; position: absolute; inset: 0;
+          background-image: ${GRAIN}; background-size: 90px;
+          opacity: .22; mix-blend-mode: multiply;
+        }
+        .ing-text { font-size: 14px; }
+        .ing-text em {
+          display: block; font-style: normal;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 11px; color: var(--ink-soft);
+        }
+        .water {
+          display: flex; align-items: center; gap: 7px;
+          margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line);
+          color: var(--ultra); font-size: 13px; font-weight: 600;
+        }
+
+        .note { color: var(--ink-soft); font-size: 12.5px; margin-top: 16px; }
+
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+        .swatch-card {
+          background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+          padding: 10px 10px 11px;
+          box-shadow: 0 2px 10px rgba(120, 95, 40, .06);
+        }
+        .swatch-card .pan-rim { padding: 4px; border-radius: 9px; }
+        .swatch-card .wash {
+          height: 92px; border-radius: 5px; position: relative; overflow: hidden;
+          box-shadow:
+            inset 0 4px 9px rgba(0,0,0,.4),
+            inset 0 -1px 2px rgba(255,255,255,.16),
+            inset 3px 0 6px rgba(0,0,0,.18);
+        }
+        .swatch-card .wash::after {
+          content: ""; position: absolute; inset: 0;
+          background-image: ${GRAIN}; background-size: 110px;
+          opacity: .24; mix-blend-mode: multiply;
+        }
+        .swatch-card .label { padding: 9px 3px 1px; }
+        .swatch-card .label strong {
+          display: block; font-family: "Fraunces", Georgia, serif;
+          font-weight: 600; font-size: 14.5px; line-height: 1.2;
+        }
+        .swatch-card .label code {
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 11px; color: var(--ink-soft);
+        }
+
+        /* the field tin */
+        .tin {
+          padding: 7px; border-radius: 22px;
+          background: linear-gradient(160deg, #E8E4DB, #B9B3A6 45%, #DDD8CD 70%, #A9A295);
+          box-shadow: 0 10px 26px rgba(90, 70, 30, .18), inset 0 1px 0 rgba(255,255,255,.8);
+        }
+        .tin-inner {
+          border-radius: 16px; padding: 12px;
+          background: linear-gradient(175deg, #FFFDF6, #F4EFE2);
+          box-shadow: inset 0 2px 10px rgba(80, 60, 20, .12);
+        }
+        .swatch-card { border: none; box-shadow: 0 1px 5px rgba(90, 70, 30, .1); }
+        .wells { display: flex; gap: 10px; margin-top: 12px; }
+        .well {
+          flex: 1; height: 52px; border-radius: 12px;
+          background: #FBF8EF;
+        }
+
+        .upload .swoosh { width: 190px; height: 40px; }
+
+        .foot {
+          display: flex; align-items: center; gap: 4px; justify-content: center;
+          margin-top: 40px; color: var(--ink-soft); font-size: 13px;
+          font-family: "Fraunces", Georgia, serif; font-style: italic;
+        }
+
+        @media (prefers-reduced-motion: no-preference) {
+          .card { animation: rise .4s ease both; }
+          @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+
+          h1::before {
+            animation: bleed .9s cubic-bezier(.2,.7,.3,1) both .15s;
+            transform-origin: left center;
+          }
+          @keyframes bleed { from { transform: scaleX(.1); opacity: 0; } }
+
+          section { animation: fade .3s ease both; }
+          @keyframes fade { from { opacity: 0; } }
+
+          .marker { animation: ripple .55s ease-out both; }
+          @keyframes ripple {
+            0% { box-shadow: 0 0 0 1.5px rgba(0,0,0,.45), 0 0 0 0 rgba(255,255,255,.85); }
+            100% { box-shadow: 0 0 0 1.5px rgba(0,0,0,.45), 0 0 0 22px rgba(255,255,255,0); }
+          }
+
+          .compare .dab.mix { animation: paintIn .55s cubic-bezier(.3,.6,.3,1) both; }
+          @keyframes paintIn { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
+
+          .water svg { animation: bob 3s ease-in-out infinite; }
+          @keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(2px); } }
+
+          .swatch-card { animation: rise .4s ease both; }
+          .grid .swatch-card:nth-child(2n) { animation-delay: .06s; }
+          .grid .swatch-card:nth-child(3n) { animation-delay: .1s; }
+
+          .upload:hover .swoosh, .upload:focus-visible .swoosh { transform: rotate(-2deg) scale(1.04); }
+          .swoosh { transition: transform .3s ease; }
+        }
+      `}</style>
+
+      <div className="wrap">
+        <header>
+          <div className="kicker">Cotman Watercolour · 14 half pans</div>
+          <h1>Field Mixer</h1>
+          <div className="sub">
+            Pick a colour from any photo, and mix it from the pans you already carry.
+          </div>
+          <Splatter
+            colors={["#E9958266", "#35519E55", "#F7CD5866", "#65832A55"]}
+            seed={4}
+            style={{ position: "absolute", right: -14, top: 8, width: 110, height: 110, pointerEvents: "none" }}
+          />
+        </header>
+
+        <nav className="tabs" role="tablist">
+          <button
+            role="tab" aria-selected={tab === "mix"}
+            className={"tab" + (tab === "mix" ? " active" : "")}
+            onClick={() => setTab("mix")}
+          >
+            Mix from photo
+          </button>
+          <button
+            role="tab" aria-selected={tab === "palette"}
+            className={"tab" + (tab === "palette" ? " active" : "")}
+            onClick={() => setTab("palette")}
+          >
+            Palette
+          </button>
+        </nav>
+
+        {tab === "mix" && (
+          <section>
+            {/* Inputs stay mounted so the picker's result always lands */}
+            <input
+              ref={fileRef} type="file" accept="image/*"
+              onChange={onFile} style={{ display: "none" }}
+            />
+            {!imgLoaded ? (
+              <div
+                className="upload" tabIndex={0} role="button"
+                onClick={() => fileRef.current?.click()}
+                onKeyDown={(e) => e.key === "Enter" && fileRef.current?.click()}
+              >
+                <svg className="swoosh" viewBox="0 0 220 46" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="sw" x1="0" x2="1">
+                      <stop offset="0" stopColor="#F7CD58" />
+                      <stop offset=".38" stopColor="#E07A5F" />
+                      <stop offset=".7" stopColor="#8F4E7E" />
+                      <stop offset="1" stopColor="#35519E" />
+                    </linearGradient>
+                  </defs>
+                  <path
+                    d="M8 30 C 55 8, 90 40, 130 22 S 200 12, 214 24"
+                    stroke="url(#sw)" strokeWidth="13" fill="none"
+                    strokeLinecap="round" opacity=".8"
+                  />
+                </svg>
+                <strong>Add a photo</strong>
+                <span>Take one now or choose from your library</span>
+              </div>
+            ) : (
+              <>
+                <div className="canvas-box">
+                  <canvas ref={canvasRef} onClick={samplePoint} />
+                  {picked && (
+                    <div
+                      key={`${picked.relX}-${picked.relY}`}
+                      className="marker"
+                      style={{
+                        left: `${picked.relX * 100}%`,
+                        top: `${picked.relY * 100}%`,
+                        background: rgbCss(picked.rgb),
+                      }}
+                    />
+                  )}
+                </div>
+                {!picked && <div className="hint">Tap anywhere on the photo to sample a colour.</div>}
+                <div style={{ textAlign: "center" }}>
+                  <button className="rephoto" onClick={() => fileRef.current?.click()}>
+                    Change photo
+                  </button>
+                </div>
+              </>
+            )}
+
+            {loadError && <div className="error">{loadError}</div>}
+
+            {picked && recipes && (
+              <>
+                <div className="target-row">
+                  <div className="target-swatch" style={{ background: rgbCss(picked.rgb) }} />
+                  <div>
+                    <h2>Target colour</h2>
+                    <code>{hex(picked.rgb)}</code>
+                  </div>
+                </div>
+
+                {recipes.map((r, i) => (
+                  <RecipeCard
+                    key={hex(picked.rgb) + "-" + i}
+                    recipe={r} target={picked.rgb} rank={i + 1} delay={i * 110}
+                  />
+                ))}
+
+                <p className="note">
+                  Mixes are predicted with a pigment-mixing model (Kubelka–Munk), so results
+                  behave like paint rather than screen colours. Real pans, paper, and water
+                  will vary — treat these as starting points and adjust by eye.
+                </p>
+              </>
+            )}
+          </section>
+        )}
+
+        {tab === "palette" && (
+          <section>
+            <div className="tin">
+              <div className="tin-inner">
+                <div className="grid">
+                  {PAINTS.map((p, i) => (
+                    <div className="swatch-card" key={p.id}>
+                      <div className="pan-rim">
+                        <div className="wash" style={{ background: panSurface(i) }} />
+                      </div>
+                      <div className="label">
+                        <strong>{p.name}</strong>
+                        <code>{p.code}</code>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="wells" aria-hidden="true">
+                  <div className="well" style={{ boxShadow: "inset 0 3px 8px rgba(0,0,0,.14), inset 0 0 0 30px rgba(53,81,158,.07)" }} />
+                  <div className="well" style={{ boxShadow: "inset 0 3px 8px rgba(0,0,0,.14), inset 0 0 0 30px rgba(158,38,60,.08)" }} />
+                  <div className="well" style={{ boxShadow: "inset 0 3px 8px rgba(0,0,0,.14), inset 0 0 0 30px rgba(101,132,43,.09)" }} />
+                </div>
+              </div>
+            </div>
+            <p className="note">
+              Your 14 half pans, shown at full strength with their pigment codes — mixing
+              wells included, stains and all.
+            </p>
+          </section>
+        )}
+
+        <footer className="foot">
+          <Splatter
+            colors={["#35519E55", "#E9958266", "#0C786955"]}
+            seed={9}
+            style={{ width: 64, height: 64 }}
+          />
+          <span>Mixed from your tin — happy painting.</span>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+
+ReactDOM.createRoot(document.getElementById("root")).render(<FieldMixer />);
+
+</script>
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("sw.js"));
+}
+</script>
+</body>
+</html>
